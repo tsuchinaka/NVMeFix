@@ -158,13 +158,22 @@ bool NVMeFixPlugin::matchingNotificationHandler(void* that, void* , IOService* s
 }
 
 void NVMeFixPlugin::handleControllers() {
-	DBGLOG("nvmef", "handleControllers for %u controllers", controllers.size());
-	for (size_t i = 0; i < controllers.size(); i++) {
-		IOLockLock(controllers[i]->lck);
-		controllers[i]->controller->retain();
-		handleController(*controllers[i]);
-		controllers[i]->controller->release();
-		IOLockUnlock(controllers[i]->lck);
+	for (size_t i = 0; ; i++) {
+		/* The list may grow meanwhile, but entries themselves stay valid */
+		IOLockLock(lck);
+		auto entry = i < controllers.size() ? controllers[i] : nullptr;
+		IOLockUnlock(lck);
+		if (!entry)
+			break;
+
+		IOLockLock(entry->lck);
+		auto controller = entry->controller;
+		if (controller) {
+			controller->retain();
+			handleController(*entry);
+			controller->release();
+		}
+		IOLockUnlock(entry->lck);
 	}
 }
 
@@ -285,7 +294,7 @@ void NVMeFixPlugin::handleController(ControllerEntry& entry) {
 	/* Get additional quirks based on identify data */
 	entry.quirks |= NVMe::quirksForController(ctrl->vid, ctrl->mn, ctrl->fr);
 
-	entry.controller->setProperty("quirks", OSNumber::withNumber(entry.quirks, 8 * sizeof(entry.quirks)));
+	entry.controller->setProperty("quirks", static_cast<unsigned long long>(entry.quirks), 8 * sizeof(entry.quirks));
 
 #ifdef DEBUG
 	char mn[40];
@@ -297,9 +306,63 @@ void NVMeFixPlugin::handleController(ControllerEntry& entry) {
 
 	if (!enableAPST(entry, ctrl))
 		SYSLOG(Log::APST, "Failed to enable APST");
+	entry.apstWanted = entry.apste;
 
 	if (!PM.init(entry, ctrl, entry.apste))
 		SYSLOG(Log::PM, "Failed to initialise power management");
+
+	publishDiagnostics(entry, ctrl);
+}
+
+/**
+ * Read-only summary for ioreg: "NVMeFix" on the controller. "APST Confirmed" is what the controller itself
+ * answers, as opposed to "apst", which only says that our command succeeded. HMB sizes are what the
+ * controller asks for; nothing here enables it.
+ */
+void NVMeFixPlugin::publishDiagnostics(ControllerEntry& entry, const NVMe::nvme_id_ctrl* ctrl) {
+	auto dict = OSDictionary::withCapacity(8);
+	if (!dict)
+		return;
+
+	auto setObject = [dict](const char* key, OSObject* value) {
+		if (value) {
+			dict->setObject(key, value);
+			value->release();
+		}
+	};
+	auto setNumber = [&setObject](const char* key, uint64_t value) {
+		setObject(key, OSNumber::withNumber(value, 64));
+	};
+
+	bool enabled {false};
+	auto known = ctrl->apsta && APSTenabled(entry, enabled) == kIOReturnSuccess;
+	setObject("APST Confirmed", OSString::withCString(!known ? "unknown" : enabled ? "on" : "off"));
+	if (entry.apste)
+		setNumber("APST Deepest State", entry.apstMaxPS);
+	setObject("Timeout Workaround", OSString::withCString(
+		kextMembers.IONVMeController.ANS2MSIWorkaround.has() ? "on" : "unavailable"));
+	/* Both fields are in 4 KiB units; 0 preferred means that the controller has no use for HMB */
+	setNumber("HMB Preferred KiB", static_cast<uint64_t>(ctrl->hmpre) * 4);
+	setNumber("HMB Minimum KiB", static_cast<uint64_t>(ctrl->hmmin) * 4);
+
+	auto states = OSArray::withCapacity(8);
+	if (states) {
+		for (unsigned i = 0; i <= ctrl->npss && i < arrsize(ctrl->psd); i++) {
+			char line[96];
+			snprintf(line, sizeof(line), "PS%u %s, entry %u us, exit %u us", i,
+				ctrl->psd[i].flags & NVMe::NVME_PS_FLAGS_NON_OP_STATE ? "idle" : "active",
+				ctrl->psd[i].entry_lat, ctrl->psd[i].exit_lat);
+			auto str = OSString::withCString(line);
+			if (str) {
+				states->setObject(str);
+				str->release();
+			}
+		}
+		setObject("Power States", states);
+	}
+
+	entry.controller->setProperty("NVMeFix", dict);
+	dict->release();
 }
 
 IOReturn NVMeFixPlugin::identify(ControllerEntry& entry, IOBufferMemoryDescriptor*& desc) {
@@ -344,27 +407,30 @@ fail:
 
 IOReturn NVMeFixPlugin::NVMeFeatures(ControllerEntry& entry, unsigned fid, unsigned* dword11,
 										IOBufferMemoryDescriptor* desc, uint32_t* res, bool set) {
-	auto ret = kIOReturnSuccess;
-
-	bool prepared {false};
-
 	if (desc) {
-		ret = desc->prepare();
-		prepared = ret == kIOReturnSuccess;
+		auto ret = desc->prepare();
+		if (ret != kIOReturnSuccess) {
+			SYSLOG(Log::Feature, "Failed to prepare buffer");
+			return ret;
+		}
 	}
 
-	if (!desc || prepared) {
-		void *req;
-		if (kextFuncs.IONVMeController.GetRequestNew.fptr)
-			req = kextFuncs.IONVMeController.GetRequestNew(entry.controller, 1, 0); /* Set 0b10 to tickle */
-		else
-			req = kextFuncs.IONVMeController.GetRequest(entry.controller, 1); /* Set 0b10 to tickle */
+	void *req;
+	if (kextFuncs.IONVMeController.GetRequestNew.fptr)
+		req = kextFuncs.IONVMeController.GetRequestNew(entry.controller, 1, 0); /* Set 0b10 to tickle */
+	else
+		req = kextFuncs.IONVMeController.GetRequest(entry.controller, 1); /* Set 0b10 to tickle */
 
-		if (!req) {
-			DBGLOG(Log::Feature, "IONVMeController::GetRequest failed");
-			ret = kIOReturnNoResources;
-		} else if (desc)
-			ret = reinterpret_cast<IODMACommand*>(req)->setMemoryDescriptor(desc);
+	auto ret = kIOReturnSuccess;
+	if (!req) {
+		DBGLOG(Log::Feature, "IONVMeController::GetRequest failed");
+		ret = kIOReturnNoResources;
+	} else {
+		auto dma = reinterpret_cast<IODMACommand*>(req);
+		bool dmaPrepared {false};
+
+		if (desc)
+			ret = dma->setMemoryDescriptor(desc);
 
 		if (ret == kIOReturnSuccess) {
 			if (set)
@@ -374,39 +440,35 @@ IOReturn NVMeFixPlugin::NVMeFeatures(ControllerEntry& entry, unsigned fid, unsig
 
 			if (dword11)
 				kextMembers.AppleNVMeRequest.command.get(req).features.dword11 = *dword11;
+
 			if (desc) {
 				kextMembers.AppleNVMeRequest.prpDescriptor.get(req) = desc;
-				ret = reinterpret_cast<IODMACommand*>(req)->prepare(0, desc->getLength());
+				ret = dma->prepare(0, desc->getLength());
+				dmaPrepared = ret == kIOReturnSuccess;
+				if (dmaPrepared)
+					ret = kextFuncs.AppleNVMeRequest.GenerateIOVMSegments(req, 0, desc->getLength());
 			}
-
-			if (ret != kIOReturnSuccess)
-				DBGLOG(Log::Feature, "Failed to prepare DMA command");
-			else {
-				if (desc)
-					ret = kextFuncs.AppleNVMeRequest.GenerateIOVMSegments(req, 0,
-																		  desc->getLength());
-
-				if (ret != kIOReturnSuccess)
-					DBGLOG(Log::Feature, "Failed to generate IO VM segments");
-				else {
-					kextMembers.AppleNVMeRequest.controller.get(req) = entry.controller;
-
-					ret = kextFuncs.IONVMeController.ProcessSyncNVMeRequest(entry.controller,
-																			req);
-					if (ret != kIOReturnSuccess)
-						DBGLOG(Log::Feature, "ProcessSyncNVMeRequest failed");
-					else if (res)
-						*res = kextMembers.AppleNVMeRequest.result.get(req);
-				}
-			}
-			if (desc)
-				reinterpret_cast<IODMACommand*>(req)->complete();
-			kextFuncs.IONVMeController.ReturnRequest(entry.controller, req);
 		}
-	} else
-		SYSLOG(Log::Feature, "Failed to prepare buffer");
 
-	if (desc && prepared)
+		if (ret != kIOReturnSuccess)
+			DBGLOG(Log::Feature, "Failed to set up DMA with 0x%x", ret);
+		else {
+			kextMembers.AppleNVMeRequest.controller.get(req) = entry.controller;
+
+			ret = kextFuncs.IONVMeController.ProcessSyncNVMeRequest(entry.controller, req);
+			if (ret != kIOReturnSuccess)
+				DBGLOG(Log::Feature, "ProcessSyncNVMeRequest failed");
+			else if (res)
+				*res = kextMembers.AppleNVMeRequest.result.get(req);
+		}
+
+		if (dmaPrepared)
+			dma->complete();
+		/* The request comes from a fixed pool, so it goes back on every path */
+		kextFuncs.IONVMeController.ReturnRequest(entry.controller, req);
+	}
+
+	if (desc)
 		desc->complete();
 
 	return ret;
@@ -419,14 +481,35 @@ bool NVMeFixPlugin::terminatedNotificationHandler(void* that, void* , IOService*
 	assert(plugin);
 	assert(service && service->metaCast("IONVMeController"));
 
-	/* Controller retain count should equal 0, so we don't need to hold its lock now */
 	IOLockLock(plugin->lck);
-	for (size_t i = 0; i < plugin->controllers.size(); i++)
-		if (plugin->controllers[i]->controller == service) {
-			plugin->controllers.erase(i);
-			break;
-	   }
+	auto entry = plugin->entryForController(service);
 	IOLockUnlock(plugin->lck);
+	if (!entry)
+		return false;
+
+	/* Detach everything under the entry lock, then tear it down outside: PMstop waits for our PM callbacks,
+	 * and powerStateDidChangeTo takes this lock. */
+	IOLockLock(entry->lck);
+	auto pm = entry->pm;
+	auto powerStates = entry->powerStates;
+	auto identify = entry->identify;
+	entry->controller = nullptr;
+	entry->pm = nullptr;
+	entry->powerStates = nullptr;
+	entry->nstates = 0;
+	entry->identify = nullptr;
+	entry->apste = entry->apstWanted = false;
+	IOLockUnlock(entry->lck);
+
+	if (powerStates)
+		atomic_fetch_sub_explicit(&plugin->activePMCount, 1, memory_order_release);
+	if (pm) {
+		service->deRegisterInterestedDriver(pm);
+		pm->PMstop();
+		pm->release();
+	}
+	delete[] powerStates;
+	OSSafeReleaseNULL(identify);
 
 	return false;
 }
@@ -475,12 +558,15 @@ void NVMeFixPlugin::init() {
 
 	return;
 fail:
-	if (lck)
-		IOLockFree(lck);
+	/* remove() waits for running handlers, and they use lck */
 	if (matchingNotifier)
 		matchingNotifier->remove();
 	if (terminationNotifier)
 		terminationNotifier->remove();
+	matchingNotifier = terminationNotifier = nullptr;
+	if (lck)
+		IOLockFree(lck);
+	lck = nullptr;
 }
 
 void NVMeFixPlugin::deinit() {

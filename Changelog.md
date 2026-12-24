@@ -2,6 +2,14 @@ NVMeFix Changelog
 =================
 #### v1.1.4
 - Fixed potential memory corruption, thx @kmiit
+- Fixed APST being reported as enabled when no table was sent to the controller
+- Fixed APST staying off until reboot after one failed attempt on wake
+- Fixed use after free when a controller is removed while it is in use
+- Fixed a leaked request when a feature command fails to set up
+- Fixed freeing a lock still in use when initialisation fails
+- Fixed debug builds reading the APST feature without a buffer
+- Skip all locking on the I/O path when APST is enabled
+- Added read-only `NVMeFix` diagnostics to the controller in IORegistry (APST state, power states, HMB sizes)
 
 #### v1.1.3
 - Added constants for macOS 26 support

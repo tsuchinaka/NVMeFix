@@ -46,6 +46,8 @@ private:
 	bool solveSymbols(KernelPatcher& kp);
 
 	atomic_bool solvedSymbols = false;
+	/* Controllers whose power states we drive ourselves; lets activityTickle skip all locking when 0 */
+	atomic_uint activePMCount = 0;
 
 	IONotifier* matchingNotifier {nullptr}, * terminationNotifier {nullptr};
 
@@ -236,6 +238,11 @@ private:
 	 */
 	static constexpr int controllerSearchDepth {20};
 
+	/**
+	 * Entries are never freed once published: activityTickle and the PM callbacks may still hold a pointer
+	 * when the controller goes away. A terminated entry has controller == nullptr. All fields are
+	 * protected by the entry's own lck.
+	 */
 	struct ControllerEntry {
 		IOService* controller {nullptr};
 		bool processed {false};
@@ -247,6 +254,9 @@ private:
 		IOService* pm {nullptr};
 		IOBufferMemoryDescriptor* identify {nullptr};
 		bool apste {false};
+		/* APST was enabled at discovery, so it is restored after every wake even if one attempt fails */
+		bool apstWanted {false};
+		int apstMaxPS {-1};
 
 		bool apstAllowed() {
 			return !(quirks & NVMe::nvme_quirks::NVME_QUIRK_NO_APST) && ps_max_latency_us > 0;
@@ -282,6 +292,7 @@ private:
 	void handleControllers();
 	void forceEnableASPM(IOService*);
 	void handleController(ControllerEntry&);
+	void publishDiagnostics(ControllerEntry&, const NVMe::nvme_id_ctrl*);
 	IOReturn identify(ControllerEntry&,IOBufferMemoryDescriptor*&);
 	bool enableAPST(ControllerEntry&, const NVMe::nvme_id_ctrl*);
 	IOReturn configureAPST(ControllerEntry&,const NVMe::nvme_id_ctrl*);

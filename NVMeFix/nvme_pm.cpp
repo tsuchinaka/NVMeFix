@@ -117,11 +117,11 @@ bool NVMeFixPlugin::PM::initActivePM(ControllerEntry& entry, const NVMe::nvme_id
 		/* In non-operational state device is not usable and we may sleep */
 		ps.capabilityFlags |= kIOPMPreventIdleSleep;
 		ps.capabilityFlags |= kIOPMDeviceUsable;
-		DBGLOG(Log::PM, "Setting ps %u capabilityFlags 0x%x", idx, ps.capabilityFlags);
+		DBGLOG(Log::PM, "Setting ps %lu capabilityFlags 0x%lx", idx, ps.capabilityFlags);
 		idx++;
 	}
 
-	DBGLOG(Log::PM, "Publishing %u states", entry.nstates);
+	DBGLOG(Log::PM, "Publishing %lu states", entry.nstates);
 	
 	auto status = entry.pm->registerPowerDriver(entry.pm, entry.powerStates, entry.nstates);
 	if (status != kIOReturnSuccess) {
@@ -137,6 +137,7 @@ bool NVMeFixPlugin::PM::initActivePM(ControllerEntry& entry, const NVMe::nvme_id
 
 	entry.pm->changePowerStateTo(1); /* Clamp lowest PS at 1 */
 	entry.pm->setIdleTimerPeriod(idlePeriod);
+	atomic_fetch_add_explicit(&plugin.activePMCount, 1, memory_order_release);
 
 	return true;
 fail:
@@ -163,6 +164,11 @@ IOReturn NVMePMProxy::setPowerState(unsigned long powerStateOrdinal, IOService *
 						static_cast<unsigned>(powerStateOrdinal)) & 0b1111;
 	/* It's ok to skip active PM */
 	if (IOLockTryLock(entry->lck)) {
+		if (!entry->controller || powerStateOrdinal >= entry->nstates) {
+			IOLockUnlock(entry->lck);
+			return kIOPMAckImplied;
+		}
+
 		uint32_t res {};
 		auto ret = plugin.NVMeFeatures(*entry, NVMe::NVME_FEAT_POWER_MGMT, nullptr, nullptr, &res,
 			false);
@@ -194,11 +200,11 @@ IOReturn NVMePMProxy::setPowerState(unsigned long powerStateOrdinal, IOService *
 
 IOReturn NVMePMProxy::powerStateDidChangeTo(IOPMPowerFlags capabilities, unsigned long stateNumber,
 											IOService *whatDevice) {
-	DBGLOG(Log::PM, "powerStateDidChangeTo 0x%x", stateNumber);
+	DBGLOG(Log::PM, "powerStateDidChangeTo 0x%lx", stateNumber);
 
 	/* FIXME: Should we ignore PAUSE->ACTIVE transition? */
-	if (!(capabilities & kIOPMDeviceUsable)) {
-		DBGLOG(Log::PM, "Ignoring transition to non-usable state 0x%x", stateNumber);
+	if (!entry || !(capabilities & kIOPMDeviceUsable)) {
+		DBGLOG(Log::PM, "Ignoring transition to non-usable state 0x%lx", stateNumber);
 		return kIOPMAckImplied;
 	}
 
@@ -208,7 +214,7 @@ IOReturn NVMePMProxy::powerStateDidChangeTo(IOPMPowerFlags capabilities, unsigne
 	IOLockLock(entry->lck);
 	NVMe::nvme_id_ctrl* identify {};
 
-	if (entry->controller != whatDevice) {
+	if (!entry->controller || entry->controller != whatDevice) {
 		DBGLOG(Log::PM, "Power state change for irrelevant device %s",
 			   whatDevice->getMetaClass()->getClassName());
 		goto done;
@@ -219,8 +225,8 @@ IOReturn NVMePMProxy::powerStateDidChangeTo(IOPMPowerFlags capabilities, unsigne
 		goto done;
 	}
 
-	if (!entry->apste) {
-		DBGLOG(Log::PM, "APST not enabled yet; not re-enabling");
+	if (!entry->apstWanted) {
+		DBGLOG(Log::PM, "APST was not enabled at discovery; not re-enabling");
 		goto done;
 	}
 
@@ -229,8 +235,8 @@ IOReturn NVMePMProxy::powerStateDidChangeTo(IOPMPowerFlags capabilities, unsigne
 	if (!identify) {
 		DBGLOG(Log::PM, "Failed to get identify bytes");
 		goto done;
-	} else if (!plugin.enableAPST(*entry, identify))
-		DBGLOG(Log::PM, "Failed to re-enable APST");
+	} else if (!plugin.enableAPST(*entry, identify) && !plugin.enableAPST(*entry, identify))
+		SYSLOG(Log::PM, "Failed to re-enable APST; will retry at next wake");
 
 done:
 	IOLockUnlock(entry->lck);
@@ -249,6 +255,10 @@ bool NVMeFixPlugin::PM::solveSymbols(KernelPatcher& kp) {
 
 bool NVMeFixPlugin::PM::activityTickle(void* controller, unsigned long type, unsigned long stateNumber) {
 	auto& plugin = NVMeFixPlugin::globalPlugin();
+
+	/* This runs for every I/O, and with APST there is nothing for us to do */
+	if (!atomic_load_explicit(&plugin.activePMCount, memory_order_acquire))
+		return plugin.kextFuncs.IONVMeController.activityTickle(controller, type, stateNumber);
 
 	ControllerEntry* entry {nullptr};
 	IOLockLock(plugin.lck);
